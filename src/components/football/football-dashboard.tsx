@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
+import { SportScoreFeedNotice } from "@/components/sportscore-feed-notice";
+import { useSportScoreOverview } from "@/components/use-sportscore-overview";
 import { ArrowLeft, CalendarDays, Filter, Search, X } from "lucide-react";
 import { CompetitionSidebar } from "@/components/football/competition-sidebar";
 import { FootballMatchCard } from "@/components/football/football-match-card";
@@ -60,10 +62,9 @@ export function FootballDashboard({ initialData }: { initialData: FootballOvervi
   const [statusFilter, setStatusFilter] = useState<MatchFilterStatus>("all");
   const [query, setQuery] = useState("");
   const [selectedCompetitionId, setSelectedCompetitionId] = useState<string | null>(null);
-  const [overview, setOverview] = useState<FootballOverviewData>(initialData);
-  const [loading, setLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const { overview, loading, unavailable, partial, stale, coolingDown, retryAt, retry } =
+    useSportScoreOverview("football", initialData, date, selectedCompetitionId);
 
   const allCatalogItems = useMemo(
     () => [...overview.competitionCatalog.topCompetitions, ...overview.competitionCatalog.topLeagues],
@@ -74,56 +75,6 @@ export function FootballDashboard({ initialData }: { initialData: FootballOvervi
     () => buildCompetitionCounts(overview.matches, allCatalogItems),
     [overview.matches, allCatalogItems],
   );
-
-  useEffect(() => {
-    let active = true;
-    const controller = new AbortController();
-
-    async function loadOverviewByDate() {
-      setLoading(true);
-      setErrorMessage(null);
-
-      try {
-        const params = new URLSearchParams({ date });
-        if (selectedCompetitionId) {
-          params.set("competition", selectedCompetitionId);
-        }
-
-        const response = await fetch(`/api/football/overview?${params.toString()}`, {
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          throw new Error(`Request failed (${response.status})`);
-        }
-
-        const data = (await response.json()) as FootballOverviewData;
-
-        if (!active) {
-          return;
-        }
-
-        setOverview(data);
-      } catch (error) {
-        if (!active || controller.signal.aborted) {
-          return;
-        }
-
-        setErrorMessage(error instanceof Error ? error.message : "Unable to load matches.");
-      } finally {
-        if (active) {
-          setLoading(false);
-        }
-      }
-    }
-
-    void loadOverviewByDate();
-
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [date, selectedCompetitionId]);
 
   const selectedCompetition = useMemo(
     () => allCatalogItems.find((item) => item.id === selectedCompetitionId) ?? null,
@@ -171,7 +122,7 @@ export function FootballDashboard({ initialData }: { initialData: FootballOvervi
             Back to homepage
           </Link>
           <h1 className="mt-2 text-3xl font-semibold tracking-tight text-stone-900">Football</h1>
-          <p className="mt-1 text-sm text-stone-600">{formatPageDate(overview.date)} (Asia/Dhaka)</p>
+          <p className="mt-1 text-sm text-stone-600">{formatPageDate(date)} (Asia/Dhaka)</p>
         </div>
 
         <button
@@ -224,7 +175,7 @@ export function FootballDashboard({ initialData }: { initialData: FootballOvervi
                 <input
                   type="date"
                   value={date}
-                  onChange={(event) => setDate(event.target.value)}
+                  onChange={(event) => { if (event.target.value) setDate(event.target.value); }}
                   className="w-full bg-transparent outline-none"
                   aria-label="Select fixtures date in Asia Dhaka"
                 />
@@ -273,13 +224,18 @@ export function FootballDashboard({ initialData }: { initialData: FootballOvervi
 
           {loading ? <p className="text-sm text-stone-600">Loading fixtures…</p> : null}
 
-          {errorMessage ? (
-            <div className="rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
-              Could not load matches for this date. {errorMessage}
-            </div>
-          ) : null}
+          <SportScoreFeedNotice
+            unavailable={unavailable}
+            partial={partial}
+            stale={stale}
+            fetchedAt={overview.feed.fetchedAt}
+            coolingDown={coolingDown}
+            retryAt={retryAt}
+            loading={loading}
+            retry={retry}
+          />
 
-          {!loading && !errorMessage && filteredMatches.length === 0 ? (
+          {!loading && !unavailable && !partial && filteredMatches.length === 0 ? (
             <div className="rounded-2xl border border-stone-200 bg-white p-6 text-sm text-stone-700">
               {selectedCompetition
                 ? `No ${selectedCompetition.name} matches found for ${formatPageDate(overview.date)} with the current filters.`
@@ -295,7 +251,7 @@ export function FootballDashboard({ initialData }: { initialData: FootballOvervi
             </div>
           ) : null}
 
-          {!errorMessage && filteredMatches.length > 0 ? (
+          {filteredMatches.length > 0 ? (
             <div className="space-y-3">
               {filteredMatches.map((match) => (
                 <FootballMatchCard key={match.id} match={match} />

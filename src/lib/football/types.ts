@@ -1,3 +1,5 @@
+import type { SportScoreFeed } from "@/lib/sportscore-feed";
+
 export type MatchStatus =
   | "live"
   | "upcoming"
@@ -86,6 +88,7 @@ export type DataDiagnostics = {
 };
 
 export type FootballOverviewData = {
+  feed: SportScoreFeed;
   date: string;
   matches: FootballMatch[];
   competitionCatalog: CompetitionCatalog;

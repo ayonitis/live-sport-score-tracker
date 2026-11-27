@@ -70,9 +70,19 @@ function matchPassesStatusFilter(match: BasketballMatch, statusFilter: Basketbal
   return ["finished", "postponed", "cancelled", "abandoned", "delayed", "suspended"].includes(match.status);
 }
 
+function resolveStatusFilter(
+  status: BasketballMatchFilterStatus,
+  matches: BasketballMatch[],
+): BasketballMatchFilterStatus {
+  if (status !== "live" || matches.some((match) => match.status === "live")) return status;
+  if (matches.some((match) => match.status === "upcoming")) return "upcoming";
+  if (matches.some((match) => match.status === "finished")) return "finished";
+  return status;
+}
+
 export function BasketballDashboard({ initialData }: { initialData: BasketballOverviewData }) {
   const [date, setDate] = useState(initialData.date);
-  const [statusFilter, setStatusFilter] = useState<BasketballMatchFilterStatus>("live");
+  const [statusFilter, setStatusFilter] = useState(() => resolveStatusFilter("live", initialData.matches));
   const [query, setQuery] = useState("");
   const [selectedCompetitionId, setSelectedCompetitionId] = useState<string | null>(null);
   const [overview, setOverview] = useState<BasketballOverviewData>(initialData);
@@ -116,6 +126,11 @@ export function BasketballDashboard({ initialData }: { initialData: BasketballOv
     [date, selectedCompetitionId],
   );
 
+  const applyOverview = useCallback((data: BasketballOverviewData) => {
+    setOverview(data);
+    setStatusFilter((current) => resolveStatusFilter(current, data.matches));
+  }, []);
+
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
@@ -128,7 +143,7 @@ export function BasketballDashboard({ initialData }: { initialData: BasketballOv
         const data = await fetchOverview(controller.signal);
         if (!active) return;
 
-        setOverview(data);
+        applyOverview(data);
       } catch (error) {
         if (!active || controller.signal.aborted) return;
         setErrorMessage(error instanceof Error ? error.message : "Unable to load basketball fixtures.");
@@ -143,7 +158,7 @@ export function BasketballDashboard({ initialData }: { initialData: BasketballOv
       active = false;
       controller.abort();
     };
-  }, [fetchOverview, reloadToken]);
+  }, [applyOverview, fetchOverview, reloadToken]);
 
   useEffect(() => {
     const hasLiveMatches = overview.matches.some((match) => match.status === "live");
@@ -152,28 +167,14 @@ export function BasketballDashboard({ initialData }: { initialData: BasketballOv
     const interval = window.setInterval(async () => {
       try {
         const data = await fetchOverview();
-        setOverview(data);
+        applyOverview(data);
       } catch {
         // keep previous data on transient polling errors
       }
     }, 45000);
 
     return () => window.clearInterval(interval);
-  }, [overview.matches, errorMessage, fetchOverview]);
-
-  useEffect(() => {
-    if (statusFilter === "live" && overview.matches.some((match) => match.status === "live")) {
-      return;
-    }
-
-    if (statusFilter === "live" && !overview.matches.some((match) => match.status === "live")) {
-      if (overview.matches.some((match) => match.status === "upcoming")) {
-        setStatusFilter("upcoming");
-      } else if (overview.matches.some((match) => match.status === "finished")) {
-        setStatusFilter("finished");
-      }
-    }
-  }, [overview.matches, statusFilter]);
+  }, [overview.matches, errorMessage, fetchOverview, applyOverview]);
 
   const selectedCompetition = useMemo(
     () => catalogItems.find((item) => item.id === selectedCompetitionId) ?? null,
@@ -195,7 +196,7 @@ export function BasketballDashboard({ initialData }: { initialData: BasketballOv
   }, [overview.matches, query, selectedCompetition, statusFilter]);
 
   function resetAllFilters() {
-    setStatusFilter("live");
+    setStatusFilter(resolveStatusFilter("live", overview.matches));
     setQuery("");
     setSelectedCompetitionId(null);
   }
@@ -251,7 +252,7 @@ export function BasketballDashboard({ initialData }: { initialData: BasketballOv
                   <button
                     key={tab.value}
                     type="button"
-                    onClick={() => setStatusFilter(tab.value)}
+                    onClick={() => setStatusFilter(resolveStatusFilter(tab.value, overview.matches))}
                     className={`rounded-full px-3 py-1.5 text-sm transition ${
                       selected
                         ? "bg-stone-900 text-stone-50"

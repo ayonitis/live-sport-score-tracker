@@ -1,6 +1,7 @@
 import "server-only";
 
 import { unstable_cache } from "next/cache";
+import { fetchSportScoreJson, sportScoreFailure, sportScoreRetryAt } from "@/lib/sportscore-request";
 import {
   preferredTopDomesticLeagues,
   preferredTopInternationalCompetitions,
@@ -40,6 +41,7 @@ type SportScoreFixturesResponse = {
 
 type FixturesFetchResult = {
   count: number;
+  fetchedAt: number;
   matches: CricketProviderMatch[];
 };
 
@@ -193,26 +195,6 @@ function normalizeMatch(raw: CricketProviderMatch, competition: CricketCompetiti
   };
 }
 
-async function fetchSportScoreJson<T>(url: string): Promise<T> {
-  const response = await fetch(url, {
-    next: { revalidate: 60 },
-    headers: { Accept: "application/json" },
-  });
-
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`SportScore cricket request failed (${response.status}): ${body.slice(0, 120)}`);
-  }
-
-  const contentType = response.headers.get("content-type") || "";
-  if (!contentType.includes("application/json")) {
-    const body = await response.text();
-    throw new Error(`SportScore returned non-JSON response: ${body.slice(0, 120)}`);
-  }
-
-  return (await response.json()) as T;
-}
-
 function isUndesiredCompetitionName(name: string): boolean {
   const normalized = normalizeKey(name);
   return normalized.includes("srl") || normalized.includes("fantasy") || normalized.includes("virtual");
@@ -281,8 +263,8 @@ function resolvePreferredCompetition(
 async function fetchPreferredCompetitionTargets(
   targets: PreferredCricketCompetitionTarget[],
 ): Promise<CricketCompetitionFilterItem[]> {
-  return Promise.all(
-    targets.map(async (target) => {
+  return mapWithConcurrency(
+    targets, 2, async (target) => {
       const params = new URLSearchParams({
         sport: CRICKET_SPORT,
         q: target.searchQuery,
@@ -291,19 +273,19 @@ async function fetchPreferredCompetitionTargets(
 
       const response = await fetchSportScoreJson<SportScoreSearchResponse>(
         `${SPORTSCORE_BASE_URL}/api/v1/search/?${params.toString()}`,
+        "competitions",
       );
 
       return resolvePreferredCompetition(target, response.competitions ?? []);
-    }),
+    },
   );
 }
 
 const getCachedCricketCompetitionCatalog = unstable_cache(
   async (): Promise<CricketCompetitionCatalog> => {
-    const [topInternationalCompetitions, topDomesticLeagues] = await Promise.all([
-      fetchPreferredCompetitionTargets(preferredTopInternationalCompetitions),
-      fetchPreferredCompetitionTargets(preferredTopDomesticLeagues),
-    ]);
+    const items = await fetchPreferredCompetitionTargets([...preferredTopInternationalCompetitions, ...preferredTopDomesticLeagues]);
+    const topInternationalCompetitions = items.slice(0, preferredTopInternationalCompetitions.length);
+    const topDomesticLeagues = items.slice(preferredTopInternationalCompetitions.length);
 
     return {
       topInternationalCompetitions,
@@ -317,7 +299,7 @@ const getCachedCricketCompetitionCatalog = unstable_cache(
 );
 
 async function fetchCompetitionFixturesByUtcDate(competitionSlug: string, utcDate: string): Promise<FixturesFetchResult> {
-  const cacheKey = `sportscore-cricket-${competitionSlug}-${utcDate}`;
+  const cacheKey = `sportscore-cricket-v2-${competitionSlug}-${utcDate}`;
 
   const cachedFetcher = unstable_cache(
     async () => {
@@ -330,10 +312,12 @@ async function fetchCompetitionFixturesByUtcDate(competitionSlug: string, utcDat
 
       const response = await fetchSportScoreJson<SportScoreFixturesResponse>(
         `${SPORTSCORE_BASE_URL}/api/v1/fixtures/?${params.toString()}`,
+        "matches",
       );
 
       return {
         count: response.count ?? 0,
+        fetchedAt: Date.now(),
         matches: response.matches ?? [],
       };
     },
@@ -364,6 +348,8 @@ type CompetitionFetchOutcome = {
   item: CricketCompetitionFilterItem;
   matches: CricketMatch[];
   failed: boolean;
+  fetchedAt?: number;
+  error?: unknown;
 };
 
 function normalizeFromProviderMatches(
@@ -406,9 +392,9 @@ async function fetchCompetitionMatchesForDhakaDate(
       return matchKeySet.has(key) ? item : null;
     });
 
-    return { item, matches, failed: false };
-  } catch {
-    return { item, matches: [], failed: true };
+    return { item, matches, failed: false, fetchedAt: Math.min(...responses.map((response) => response.fetchedAt)) };
+  } catch (error) {
+    return { item, matches: [], failed: true, error };
   }
 }
 
@@ -424,17 +410,18 @@ function collectAvailableFormats(matches: CricketMatch[]): CricketFormat[] {
   return ["test", "odi", "t20"].filter((format) => formatSet.has(format as CricketFormat)) as CricketFormat[];
 }
 
-export function getFallbackCricketOverview(errorNote: string): CricketOverviewData {
+export function getFallbackCricketOverview(error: unknown): CricketOverviewData {
   const fallbackDate = getTodayDhakaDate();
 
   return {
     date: fallbackDate,
     matches: [],
+    feed: { state: "unavailable", fetchedAt: null, retryAt: sportScoreFailure(error).retryAt },
     availableFormats: [],
     competitionCatalog: {
       topInternationalCompetitions: preferredTopInternationalCompetitions.map(createUnsupportedItem),
       topDomesticLeagues: preferredTopDomesticLeagues.map(createUnsupportedItem),
-      limitationNote: `Cricket provider data is temporarily unavailable. ${errorNote}`,
+      limitationNote: "Competition filters are temporarily unavailable.",
     },
     diagnostics: {
       provider: "sportscore",
@@ -459,6 +446,8 @@ export async function getCricketOverview(date?: string, competitionId?: string):
   const catalog = await getCachedCricketCompetitionCatalog();
   const allItems = [...catalog.topInternationalCompetitions, ...catalog.topDomesticLeagues];
   const utcDates = getUtcDatesForDhakaDate(safeDhakaDate);
+  const supportedItems = allItems.filter((item) => item.supported);
+  const coverageLimited = supportedItems.length === 0;
 
   const selectedCompetition =
     competitionId && competitionId !== "all"
@@ -467,29 +456,30 @@ export async function getCricketOverview(date?: string, competitionId?: string):
 
   let matches: CricketMatch[] = [];
   let failedCompetitionRequests = 0;
+  let fetchedAt: number | null = null;
   const technicalNotes: string[] = [];
 
   if (selectedCompetition) {
-    try {
-      const responses = await Promise.all(
-        utcDates.map((utcDate) => fetchCompetitionFixturesByUtcDate(selectedCompetition.slug, utcDate)),
-      );
-      const rawMatches = responses.flatMap((response) => response.matches);
+    const responses = await Promise.all(
+      utcDates.map((utcDate) => fetchCompetitionFixturesByUtcDate(selectedCompetition.slug, utcDate)),
+    );
+    fetchedAt = Math.min(...responses.map((response) => response.fetchedAt));
+    const rawMatches = responses.flatMap((response) => response.matches);
 
-      matches = normalizeFromProviderMatches(rawMatches, safeDhakaDate, () => selectedCompetition);
-      technicalNotes.push(`Competition-specific mode for ${selectedCompetition.name} using slug ${selectedCompetition.slug}.`);
-    } catch {
-      failedCompetitionRequests = 1;
-      technicalNotes.push("Competition-specific request failed.");
-    }
+    matches = normalizeFromProviderMatches(rawMatches, safeDhakaDate, () => selectedCompetition);
+    technicalNotes.push(`Competition-specific mode for ${selectedCompetition.name} using slug ${selectedCompetition.slug}.`);
   } else {
-    const supportedItems = allItems.filter((item) => item.supported);
 
     const outcomes = await mapWithConcurrency(supportedItems, 2, async (item) =>
       fetchCompetitionMatchesForDhakaDate(item, safeDhakaDate, utcDates),
     );
 
     failedCompetitionRequests = outcomes.filter((outcome) => outcome.failed).length;
+    if (outcomes.length > 0 && failedCompetitionRequests === outcomes.length) {
+      throw outcomes[0].error;
+    }
+    const timestamps = outcomes.flatMap((outcome) => outcome.fetchedAt === undefined ? [] : [outcome.fetchedAt]);
+    fetchedAt = timestamps.length > 0 ? Math.min(...timestamps) : null;
     matches = outcomes
       .flatMap((outcome) => outcome.matches)
       .sort((a, b) => new Date(a.kickoffUtc).getTime() - new Date(b.kickoffUtc).getTime());
@@ -506,17 +496,25 @@ export async function getCricketOverview(date?: string, competitionId?: string):
     timezone: "Asia/Dhaka",
     requestedDhakaDate: safeDhakaDate,
     queriedUtcDates: utcDates,
-    supportedCompetitionCount: allItems.filter((item) => item.supported).length,
+    supportedCompetitionCount: supportedItems.length,
     unsupportedCompetitionCount: allItems.filter((item) => !item.supported).length,
     failedCompetitionRequests,
-    completeness: failedCompetitionRequests === 0 ? "complete" : "partial",
+    completeness: coverageLimited || failedCompetitionRequests > 0 ? "partial" : "complete",
     technicalNotes,
   };
 
   return {
     date: safeDhakaDate,
     matches,
-    competitionCatalog: catalog,
+    feed: {
+      state: diagnostics.completeness === "partial" ? "partial" : "available",
+      fetchedAt,
+      stale: fetchedAt !== null && Date.now() - fetchedAt > 90_000,
+      retryAt: sportScoreRetryAt(),
+    },
+    competitionCatalog: coverageLimited
+      ? { ...catalog, limitationNote: "SportScore returned no supported competitions." }
+      : catalog,
     availableFormats: collectAvailableFormats(matches),
     diagnostics,
   };

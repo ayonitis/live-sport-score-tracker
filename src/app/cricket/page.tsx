@@ -9,9 +9,7 @@ export default async function CricketPage() {
   try {
     overview = await getCricketOverview();
   } catch (error) {
-    overview = getFallbackCricketOverview(
-      error instanceof Error ? error.message : "Unable to reach SportScore cricket feed.",
-    );
+    overview = getFallbackCricketOverview(error);
   }
 
   return <CricketDashboard initialData={overview} />;

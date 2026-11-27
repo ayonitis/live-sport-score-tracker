@@ -1,8 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, CalendarDays, ChevronLeft, ChevronRight, Filter, RefreshCw, Search, X } from "lucide-react";
+import { SportScoreFeedNotice } from "@/components/sportscore-feed-notice";
+import { useSportScoreOverview } from "@/components/use-sportscore-overview";
+import { ArrowLeft, CalendarDays, ChevronLeft, ChevronRight, Filter, Search, X } from "lucide-react";
 import { CricketCompetitionSidebar } from "@/components/cricket/cricket-competition-sidebar";
 import { CricketMatchCard } from "@/components/cricket/cricket-match-card";
 import type {
@@ -94,11 +96,12 @@ export function CricketDashboard({ initialData }: { initialData: CricketOverview
   const [formatFilter, setFormatFilter] = useState<CricketFormat | "all">("all");
   const [query, setQuery] = useState("");
   const [selectedCompetitionId, setSelectedCompetitionId] = useState<string | null>(null);
-  const [overview, setOverview] = useState<CricketOverviewData>(initialData);
-  const [loading, setLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [reloadToken, setReloadToken] = useState(0);
+  const updateFormat = useCallback((data: CricketOverviewData) => {
+    setFormatFilter((current) => current !== "all" && !data.availableFormats.includes(current) ? "all" : current);
+  }, []);
+  const { overview, loading, unavailable, partial, stale, coolingDown, retryAt, retry } =
+    useSportScoreOverview("cricket", initialData, date, selectedCompetitionId, updateFormat);
 
   const allCatalogItems = useMemo(
     () => [...overview.competitionCatalog.topInternationalCompetitions, ...overview.competitionCatalog.topDomesticLeagues],
@@ -110,82 +113,10 @@ export function CricketDashboard({ initialData }: { initialData: CricketOverview
     [overview.matches, allCatalogItems],
   );
 
-  const fetchOverview = useCallback(
-    async (signal?: AbortSignal) => {
-      const params = new URLSearchParams({ date });
-      if (selectedCompetitionId) {
-        params.set("competition", selectedCompetitionId);
-      }
-
-      const response = await fetch(`/api/cricket/overview?${params.toString()}`, { signal });
-
-      if (!response.ok) {
-        throw new Error(`Request failed (${response.status})`);
-      }
-
-      return (await response.json()) as CricketOverviewData;
-    },
-    [date, selectedCompetitionId],
-  );
-
-  useEffect(() => {
-    let active = true;
-    const controller = new AbortController();
-
-    async function loadData() {
-      setLoading(true);
-      setErrorMessage(null);
-
-      try {
-        const data = await fetchOverview(controller.signal);
-        if (!active) return;
-        setOverview(data);
-      } catch (error) {
-        if (!active || controller.signal.aborted) return;
-        setErrorMessage(error instanceof Error ? error.message : "Unable to load cricket matches.");
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-
-    void loadData();
-
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [fetchOverview, reloadToken]);
-
-  useEffect(() => {
-    const hasLiveMatches = overview.matches.some((match) => match.status === "live");
-    if (!hasLiveMatches || errorMessage) {
-      return;
-    }
-
-    const interval = window.setInterval(async () => {
-      try {
-        const data = await fetchOverview();
-        setOverview(data);
-      } catch {
-        // keep previous data during transient polling failures
-      }
-    }, 60000);
-
-    return () => {
-      window.clearInterval(interval);
-    };
-  }, [overview.matches, errorMessage, fetchOverview]);
-
   const selectedCompetition = useMemo(
     () => allCatalogItems.find((item) => item.id === selectedCompetitionId) ?? null,
     [allCatalogItems, selectedCompetitionId],
   );
-
-  useEffect(() => {
-    if (formatFilter !== "all" && !overview.availableFormats.includes(formatFilter)) {
-      setFormatFilter("all");
-    }
-  }, [formatFilter, overview.availableFormats]);
 
   const filteredMatches = useMemo(() => {
     const loweredQuery = query.trim().toLowerCase();
@@ -235,7 +166,7 @@ export function CricketDashboard({ initialData }: { initialData: CricketOverview
             Back to homepage
           </Link>
           <h1 className="mt-2 text-3xl font-semibold tracking-tight text-stone-900">Cricket</h1>
-          <p className="mt-1 text-sm text-stone-600">{formatPageDate(overview.date)} (Asia/Dhaka)</p>
+          <p className="mt-1 text-sm text-stone-600">{formatPageDate(date)} (Asia/Dhaka)</p>
         </div>
 
         <button
@@ -343,7 +274,7 @@ export function CricketDashboard({ initialData }: { initialData: CricketOverview
                 <input
                   type="date"
                   value={date}
-                  onChange={(event) => setDate(event.target.value)}
+                  onChange={(event) => { if (event.target.value) setDate(event.target.value); }}
                   className="w-full bg-transparent outline-none"
                   aria-label="Select cricket fixtures date in Asia Dhaka"
                 />
@@ -396,23 +327,18 @@ export function CricketDashboard({ initialData }: { initialData: CricketOverview
 
           {loading ? <p className="text-sm text-stone-600">Loading cricket fixtures…</p> : null}
 
-          {errorMessage ? (
-            <div className="rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
-              Could not load cricket fixtures. {errorMessage}
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMessage(null);
-                  setReloadToken((token) => token + 1);
-                }}
-                className="ml-2 inline-flex items-center gap-1 underline underline-offset-2"
-              >
-                <RefreshCw className="h-3.5 w-3.5" /> Retry
-              </button>
-            </div>
-          ) : null}
+          <SportScoreFeedNotice
+            unavailable={unavailable}
+            partial={partial}
+            stale={stale}
+            fetchedAt={overview.feed.fetchedAt}
+            coolingDown={coolingDown}
+            retryAt={retryAt}
+            loading={loading}
+            retry={retry}
+          />
 
-          {!loading && !errorMessage && filteredMatches.length === 0 ? (
+          {!loading && !unavailable && !partial && filteredMatches.length === 0 ? (
             <div className="rounded-2xl border border-stone-200 bg-white p-6 text-sm text-stone-700">
               {selectedCompetition
                 ? `No ${selectedCompetition.name} fixtures found for ${formatPageDate(overview.date)} with the current filters.`
@@ -428,7 +354,7 @@ export function CricketDashboard({ initialData }: { initialData: CricketOverview
             </div>
           ) : null}
 
-          {!errorMessage && filteredMatches.length > 0 ? (
+          {filteredMatches.length > 0 ? (
             <div className="space-y-3">
               {filteredMatches.map((match) => (
                 <CricketMatchCard key={match.id} match={match} />

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { sportScoreFailure } from "@/lib/sportscore-request";
 import { getCricketOverview } from "@/lib/cricket/sportscore";
 
 function normalizeDateParam(value: string | null): string | undefined {
@@ -26,16 +27,13 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(overview, {
       headers: {
-        "Cache-Control": "s-maxage=60, stale-while-revalidate=120",
+        "Cache-Control": "no-store",
       },
     });
   } catch (error) {
-    return NextResponse.json(
-      {
-        error: "Unable to load cricket overview data.",
-        details: error instanceof Error ? error.message : "Unknown error",
-      },
-      { status: 502 },
-    );
+    const { message, retryAt } = sportScoreFailure(error);
+    const headers = new Headers({ "Cache-Control": "no-store" });
+    if (retryAt !== null) headers.set("Retry-After", new Date(Math.ceil(retryAt / 1000) * 1000).toUTCString());
+    return NextResponse.json({ error: message, retryAt }, { status: retryAt === null ? 502 : 503, headers });
   }
 }

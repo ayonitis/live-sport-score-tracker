@@ -1,3 +1,5 @@
+import type { SportScoreFeed } from "@/lib/sportscore-feed";
+
 export type CricketMatchStatus =
   | "live"
   | "upcoming"
@@ -90,6 +92,7 @@ export type CricketDiagnostics = {
 };
 
 export type CricketOverviewData = {
+  feed: SportScoreFeed;
   date: string;
   matches: CricketMatch[];
   competitionCatalog: CricketCompetitionCatalog;
